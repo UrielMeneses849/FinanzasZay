@@ -93,7 +93,12 @@ test("dos usuarios autorizados comparten cuenta, otros usuarios y anon quedan fu
     assert.equal(read.rows[0].state.plans.length, 0);
     const { incomePlans, ...legacy } = read.rows[0].state;
     assert.equal(incomePlans.length, 1);
-    await assert.rejects(() => save(legacy, 1, false), /ZAY_UPDATE_REQUIRED/);
+    legacy.name = "Cambio desde versión anterior";
+    await save(legacy, 1, false);
+    const preserved = await db.query<{ state: typeof state }>(
+      "select state from public.zay_accounts",
+    );
+    assert.deepEqual(preserved.rows[0].state.incomePlans, [income]);
     const wrong = structuredClone(state);
     wrong.movements.push({
       id: "movement-income",
@@ -103,17 +108,23 @@ test("dos usuarios autorizados comparten cuenta, otros usuarios y anon quedan fu
       amount: -1000,
     });
     wrong.incomePlans[0].movementId = "movement-income";
-    await assert.rejects(() => save(wrong, 1), /ZAY_INVALID_PLAN_PAYMENT/);
+    await assert.rejects(() => save(wrong, 2), /ZAY_INVALID_PLAN_PAYMENT/);
     state.movements.push({ ...wrong.movements[0], amount: 1000 });
     state.incomePlans[0].movementId = "movement-income";
     state.name = "Zayris compartido";
-    await save(state, 1);
+    await save(state, 2);
     await assert.rejects(() => save(state, 1), /ZAY_CONFLICT/);
+    const oldWithPostedIncome = structuredClone(legacy);
+    oldWithPostedIncome.movements.push({ ...state.movements[0], voided: true });
+    await assert.rejects(
+      () => save(oldWithPostedIncome, 3, false),
+      /ZAY_UPDATE_REQUIRED/,
+    );
     await session(0, true);
     const updated = await db.query<{ revision: number }>(
       "select revision from public.zay_accounts",
     );
-    assert.equal(Number(updated.rows[0].revision), 2);
+    assert.equal(Number(updated.rows[0].revision), 3);
     await session(2, false);
     assert.equal(
       (await db.query("select * from public.zay_accounts")).rows.length,

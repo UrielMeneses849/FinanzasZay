@@ -84,9 +84,21 @@ begin
  if octet_length(p_state::text) > 20000000 then raise exception 'ZAY_SIZE_LIMIT'; end if;
  perform pg_advisory_xact_lock(hashtextextended(u::text,0));
  select revision,state into current_revision,current_state from public.zay_accounts where user_id=u for update;
- if not p_current_client and (coalesce(current_state->'incomePlans','[]'::jsonb) <> '[]'::jsonb or p_state ? 'incomePlans')
- then raise exception 'ZAY_UPDATE_REQUIRED'; end if;
  if coalesce(current_revision,0) <> p_expected_revision then raise exception 'ZAY_CONFLICT'; end if;
+ if not p_current_client then
+  -- Legacy clients can keep managing normal movements, but never overwrite income plans.
+  if exists (
+   select 1 from jsonb_array_elements(coalesce(current_state->'incomePlans','[]'::jsonb)) ip
+   join lateral jsonb_array_elements(current_state->'movements') prior
+    on prior->>'id'=ip->>'movementId'
+   where not exists (
+    select 1 from jsonb_array_elements(p_state->'movements') incoming where incoming=prior
+   )
+  ) then raise exception 'ZAY_UPDATE_REQUIRED'; end if;
+  p_state:=p_state-'incomePlans';
+  if current_state ? 'incomePlans' then p_state:=jsonb_set(p_state,'{incomePlans}',current_state->'incomePlans'); end if;
+ end if;
+ if octet_length(p_state::text) > 20000000 then raise exception 'ZAY_SIZE_LIMIT'; end if;
  perform public.zay_validate_state(p_state);
  next_revision:=coalesce(current_revision,0)+1;
  if current_revision is not null then
