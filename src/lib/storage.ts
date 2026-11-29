@@ -80,19 +80,47 @@ export async function pull() {
     .select("state, revision")
     .maybeSingle();
   if (error) throw error;
-  return data as { state: State; revision: number } | null;
+  if (!data) return null;
+  const wire = data.state as State & { incomePlans?: State["plans"] };
+  const { incomePlans, ...state } = wire;
+  return {
+    state: { ...state, plans: [...state.plans, ...(incomePlans ?? [])] },
+    revision: Number(data.revision),
+  };
+}
+export async function cloudSupportsIncomePlans() {
+  if (!supabase) return false;
+  try {
+    const { data, error } = await supabase.rpc("zay_income_plans_ready");
+    return !error && data === true;
+  } catch {
+    return false;
+  }
 }
 export async function push(state: State, revision: number) {
   if (!supabase) throw Error("Supabase no está configurado.");
-  const { data, error } = await supabase.rpc("zay_save_account", {
-    p_state: state,
-    p_expected_revision: revision,
-  });
+  const incomePlans = state.plans.filter((p) => p.kind === "income");
+  const transmitted = incomePlans.length
+    ? {
+        ...state,
+        plans: state.plans.filter((p) => p.kind !== "income"),
+        incomePlans,
+      }
+    : state;
+  const { data, error } = await supabase.rpc(
+    incomePlans.length ? "zay_save_account_v2" : "zay_save_account",
+    {
+      p_state: transmitted,
+      p_expected_revision: revision,
+    },
+  );
   if (error)
     throw Error(
       error.message.includes("ZAY_CONFLICT")
         ? "Hay cambios en otro dispositivo. Descarga el respaldo y resuelve el conflicto desde Ajustes."
-        : error.message,
+        : error.message.includes("ZAY_UPDATE_REQUIRED")
+          ? "Actualiza Zay antes de sincronizar estos cambios."
+          : error.message,
     );
   return Number(data);
 }

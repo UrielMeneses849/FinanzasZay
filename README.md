@@ -55,3 +55,9 @@ Ver `design-qa.md` y `docs/verification.md`. El proyecto incluye un modo de ejem
 ## Aplicación publicada
 
 [Abre Zay](https://urielmeneses849.github.io/FinanzasZay/). Solo las cuentas autorizadas `zayris` y `uriel` pueden acceder al patrimonio compartido. Las contraseñas se entregan por separado y no están en este repositorio.
+
+### Planeación de ingresos y compatibilidad
+
+La planeación no afecta el efectivo hasta registrar el cobro o el pago. La fecha real se registra por separado. Deshacer deja el movimiento anulado en el historial y devuelve el plan a la proyección. Los movimientos directos se corrigen desde su detalle y los vinculados desde su plan o inversión.
+
+Para habilitar ingresos compartidos se requiere `202611290001_zay_income_plans.sql`. La aplicación consulta la disponibilidad en Supabase después de iniciar sesión. Los ingresos planeados se transmiten separados de los egresos para que una versión anterior no los reste. En un espacio que ya tiene planes de ingreso, las versiones anteriores no pueden sincronizar escrituras: volver a abrir la aplicación en línea para cargar el nuevo código. No borrar los datos locales si hay cambios sin sincronizar.

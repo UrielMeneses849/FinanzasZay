@@ -14,6 +14,11 @@ import {
   entries,
   today,
   forecast,
+  planStatus,
+  planImpact,
+  completePlan,
+  editPlan,
+  reopenPlan,
   uid,
 } from "../../src/lib/finance.ts";
 test("centavos exactos, rechaza flotantes ambiguos y cantidades fraccionarias", () => {
@@ -144,4 +149,90 @@ test("plan de mercancía se consume con compras sin duplicar el egreso", () => {
   assert.equal(balance(s), 14530000);
   assert.equal(future.projected, (14530000 - 180000) / 100);
   assert.equal(entries(s).filter((e) => e.kind === "movement").length, 0);
+});
+
+test("planned income and legacy expenses affect forecast without changing cash", () => {
+  const s = blank("Prueba", 100000);
+  const next = new Date();
+  next.setDate(1);
+  next.setMonth(next.getMonth() + 1);
+  const date = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, "0")}-01`;
+  s.plans = [
+    {
+      id: "i",
+      kind: "income",
+      concept: "Cobro",
+      date,
+      category: "Ingresos",
+      amount: 25000,
+    },
+    { id: "e", concept: "Pago", date, category: "Otros", amount: 9000 },
+    {
+      id: "c",
+      kind: "income",
+      concept: "Cancelado",
+      date,
+      category: "Ingresos",
+      amount: 500,
+      cancelled: true,
+    },
+  ];
+  assert.equal(balance(s), 100000);
+  const nextMonth = forecast(s).find((x) =>
+    x.date.startsWith(date.slice(0, 7)),
+  );
+  assert.equal(nextMonth?.projected, 1160);
+  s.movements.push({
+    id: "m",
+    concept: "Cobro",
+    amount: 25000,
+    date: s.openingDate,
+    category: "Ingresos",
+  });
+  s.plans[0].movementId = "m";
+  assert.doesNotThrow(() => validate(s));
+  assert.equal(balance(s), 125000);
+  assert.equal(
+    forecast(s).find((x) => x.date.startsWith(date.slice(0, 7)))?.projected,
+    1160,
+  );
+});
+
+test("complete, edit, undo and complete again without duplicating cash", () => {
+  const s = blank("Demo", 100000);
+  const date = today();
+  for (const kind of ["income", "expense"] as const) {
+    const sign = kind === "income" ? 1 : -1;
+    const baseline = balance(s);
+    const id = kind;
+    const values = { concept: "Plan", date, amount: 2000, category: "Otros" };
+    s.plans.push({ id, kind, ...values });
+    const p = s.plans.at(-1)!;
+    assert.equal(planStatus(s, p), "planned");
+    assert.equal(balance(s), baseline);
+    assert.throws(() => completePlan(s, id, "2999-01-01"));
+    completePlan(s, id, date);
+    assert.equal(planStatus(s, p), "completed");
+    assert.equal(balance(s), baseline + sign * 2000);
+    assert.throws(() => completePlan(s, id, date));
+    assert.equal(planImpact(s).income + planImpact(s).expense, 0);
+    const first = p.movementId;
+    editPlan(s, id, { ...values, amount: 3000, concept: "Plan editado" }, date);
+    assert.equal(p.movementId, first);
+    assert.equal(balance(s), baseline + sign * 3000);
+    assert.doesNotThrow(() => validate(s));
+    reopenPlan(s, id);
+    assert.equal(planStatus(s, p), "planned");
+    assert.equal(balance(s), baseline);
+    assert(s.movements.find((m) => m.id === first)?.voided);
+    p.cancelled = true;
+    assert.equal(planStatus(s, p), "cancelled");
+    assert.equal(planImpact(s).income + planImpact(s).expense, 0);
+    reopenPlan(s, id);
+    assert.equal(planStatus(s, p), "planned");
+    completePlan(s, id, date);
+    assert.notEqual(p.movementId, first);
+    assert.equal(balance(s), baseline + sign * 3000);
+    assert.doesNotThrow(() => validate(s));
+  }
 });

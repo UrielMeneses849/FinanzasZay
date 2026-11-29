@@ -42,6 +42,12 @@ test("dos usuarios autorizados comparten cuenta, otros usuarios y anon quedan fu
         "utf8",
       ),
     );
+    await db.exec(
+      await readFile(
+        "supabase/migrations/202611290001_zay_income_plans.sql",
+        "utf8",
+      ),
+    );
     await db.exec("set role authenticated");
     const session = async (index: number, allowed: boolean) =>
       db.query(
@@ -57,13 +63,25 @@ test("dos usuarios autorizados comparten cuenta, otros usuarios y anon quedan fu
           }),
         ],
       );
-    const save = (s: unknown, revision: number) =>
-      db.query("select public.zay_save_account($1::jsonb,$2::bigint)", [
-        JSON.stringify(s),
-        revision,
-      ]);
-    const state = blank("Zayris", 100000, today());
+    const save = (s: unknown, revision: number, modern = true) =>
+      db.query(
+        `select public.zay_save_account${modern ? "_v2" : ""}($1::jsonb,$2::bigint)`,
+        [JSON.stringify(s), revision],
+      );
+    const state = {
+      ...blank("Zayris", 100000, today()),
+      incomePlans: [] as Array<import("../../src/lib/finance.ts").Plan>,
+    };
     await session(0, true);
+    const income = {
+      id: "plan-income",
+      kind: "income" as const,
+      date: today(),
+      concept: "Cobro",
+      category: "Ingresos",
+      amount: 1000,
+    };
+    state.incomePlans.push(income);
     await save(state, 0);
     await session(1, true);
     const read = await db.query<{ user_id: string; state: typeof state }>(
@@ -72,6 +90,22 @@ test("dos usuarios autorizados comparten cuenta, otros usuarios y anon quedan fu
     assert.equal(read.rows.length, 1);
     assert.equal(read.rows[0].user_id, ids[0]);
     assert.equal(read.rows[0].state.opening, 100000);
+    assert.equal(read.rows[0].state.plans.length, 0);
+    const { incomePlans, ...legacy } = read.rows[0].state;
+    assert.equal(incomePlans.length, 1);
+    await assert.rejects(() => save(legacy, 1, false), /ZAY_UPDATE_REQUIRED/);
+    const wrong = structuredClone(state);
+    wrong.movements.push({
+      id: "movement-income",
+      date: today(),
+      concept: "Cobro",
+      category: "Ingresos",
+      amount: -1000,
+    });
+    wrong.incomePlans[0].movementId = "movement-income";
+    await assert.rejects(() => save(wrong, 1), /ZAY_INVALID_PLAN_PAYMENT/);
+    state.movements.push({ ...wrong.movements[0], amount: 1000 });
+    state.incomePlans[0].movementId = "movement-income";
     state.name = "Zayris compartido";
     await save(state, 1);
     await assert.rejects(() => save(state, 1), /ZAY_CONFLICT/);

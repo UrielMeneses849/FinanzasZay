@@ -42,6 +42,7 @@ export type Lot = {
   createdAt: string;
 };
 export type Plan = {
+  kind?: "income" | "expense";
   id: string;
   concept: string;
   amount: number;
@@ -141,6 +142,89 @@ export const pendingPlans = (s: State) =>
         : p.amount,
     }))
     .filter((p) => p.amount > 0);
+export const planDelta = (p: Plan) =>
+  p.kind === "income" ? p.amount : -p.amount;
+export const plannedCost = (s: State, p: Plan) => {
+  const lot = p.lotId && s.lots.find((l) => l.id === p.lotId);
+  return lot ? cost(lot) : 0;
+};
+export function planStatus(s: State, p: Plan) {
+  if (p.cancelled) return "cancelled";
+  if (p.movementId || (p.lotId && plannedCost(s, p) >= p.amount))
+    return "completed";
+  return "planned";
+}
+export function completePlan(s: State, id: string, date: string) {
+  const p = s.plans.find((item) => item.id === id);
+  if (!p || planStatus(s, p) !== "planned" || p.lotId)
+    throw Error("Este plan no se puede completar manualmente.");
+  if (!validDate(date) || date < s.openingDate || date > today())
+    throw Error("La fecha real debe estar entre la apertura y hoy.");
+  const movementId = uid();
+  s.movements.push({
+    id: movementId,
+    amount: planDelta(p),
+    concept: p.concept,
+    category: p.category,
+    date,
+  });
+  p.movementId = movementId;
+}
+export function reopenPlan(s: State, id: string) {
+  const p = s.plans.find((item) => item.id === id);
+  if (!p) throw Error("Plan no encontrado.");
+  if (p.movementId) {
+    const m = s.movements.find(
+      (item) => item.id === p.movementId && !item.voided,
+    );
+    if (!m) throw Error("No se encontró el movimiento asociado.");
+    m.voided = true;
+    delete p.movementId;
+  } else if (!p.cancelled) {
+    throw Error("Este plan no se puede reabrir manualmente.");
+  }
+  delete p.cancelled;
+}
+export function editPlan(
+  s: State,
+  id: string,
+  changes: Pick<Plan, "concept" | "amount" | "date" | "category">,
+  actualDate?: string,
+) {
+  const p = s.plans.find((item) => item.id === id);
+  if (!p) throw Error("Plan no encontrado.");
+  if (
+    p.lotId &&
+    (changes.amount < plannedCost(s, p) || changes.category !== p.category)
+  )
+    throw Error(
+      "El importe no puede ser menor que las compras registradas ni cambiar de categoría.",
+    );
+  if (p.movementId) {
+    const m = s.movements.find(
+      (item) => item.id === p.movementId && !item.voided,
+    );
+    if (!m) throw Error("No se encontró el movimiento asociado.");
+    Object.assign(m, {
+      concept: changes.concept,
+      amount: planDelta({ ...p, amount: changes.amount }),
+      category: changes.category,
+      date: actualDate ?? m.date,
+    });
+  }
+  Object.assign(p, changes);
+}
+export function planImpact(s: State, through?: string, excluding?: string) {
+  return pendingPlans(s)
+    .filter((p) => p.id !== excluding && (!through || p.date <= through))
+    .reduce(
+      (a, p) =>
+        planDelta(p) > 0
+          ? { income: a.income + p.amount, expense: a.expense }
+          : { income: a.income, expense: a.expense + p.amount },
+      { income: 0, expense: 0 },
+    );
+}
 export type Entry = {
   id: string;
   date: string;
@@ -203,8 +287,7 @@ export function balance(s: State, date = today()) {
       .reduce((a, e) => a + e.amount, 0)
   );
 }
-export function forecast(s: State, months = 6) {
-  const now = today();
+export function forecast(s: State, months = 6, now = today()) {
   const d = new Date(now + "T12:00:00");
   const list: {
     month: string;
@@ -214,25 +297,44 @@ export function forecast(s: State, months = 6) {
   }[] = [];
   for (let i = -2; i < months - 2; i++) {
     const end = new Date(d.getFullYear(), d.getMonth() + i + 1, 0);
-    const date =
-      i === 0
-        ? now
-        : `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, "0")}-${String(end.getDate()).padStart(2, "0")}`;
+    const monthEnd = `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, "0")}-${String(end.getDate()).padStart(2, "0")}`;
+    const date = i === 0 ? now : monthEnd;
     if (date < s.openingDate) continue;
-    const planned =
-      i > 0
-        ? pendingPlans(s)
-            .filter((p) => p.date <= date)
-            .reduce((a, p) => a + p.amount, 0)
-        : 0;
+    const planned = i > 0 ? planImpact(s, date) : { income: 0, expense: 0 };
     list.push({
-      month: new Intl.DateTimeFormat("es-MX", { month: "short" })
-        .format(end)
-        .replace(".", ""),
+      month:
+        i === 0 && now < monthEnd
+          ? "Hoy"
+          : new Intl.DateTimeFormat("es-MX", { month: "short" })
+              .format(end)
+              .replace(".", ""),
       date,
       real: i <= 0 ? balance(s, date) / 100 : null,
-      projected: i >= 0 ? (balance(s, date) - planned) / 100 : null,
+      projected:
+        i >= 0
+          ? (balance(s, date) + planned.income - planned.expense) / 100
+          : null,
     });
+    if (i === 0 && now < monthEnd) {
+      const closing = planImpact(s, monthEnd);
+      if (closing.income || closing.expense) {
+        list.push({
+          month: new Intl.DateTimeFormat("es-MX", { month: "short" })
+            .format(end)
+            .replace(".", ""),
+          date: monthEnd,
+          real: null,
+          projected:
+            (balance(s, monthEnd) + closing.income - closing.expense) / 100,
+        });
+      } else {
+        list[list.length - 1].month = new Intl.DateTimeFormat("es-MX", {
+          month: "short",
+        })
+          .format(end)
+          .replace(".", "");
+      }
+    }
   }
   return list;
 }
@@ -369,7 +471,11 @@ export function validate(s: State) {
   for (const p of s.plans) {
     id(p.id);
     if (
-      (p.lotId && (!s.lots.some((l) => l.id === p.lotId) || p.movementId)) ||
+      (p.kind !== undefined && p.kind !== "expense" && p.kind !== "income") ||
+      (p.lotId &&
+        (p.kind === "income" ||
+          !s.lots.some((l) => l.id === p.lotId) ||
+          p.movementId)) ||
       !text(p.concept) ||
       !amount(p.amount) ||
       p.amount < 1 ||
@@ -377,7 +483,8 @@ export function validate(s: State) {
       p.date < s.openingDate ||
       (p.movementId &&
         !s.movements.some(
-          (m) => m.id === p.movementId && !m.voided && m.amount === -p.amount,
+          (m) =>
+            m.id === p.movementId && !m.voided && m.amount === planDelta(p),
         ))
     )
       fail("Plan no válido.");

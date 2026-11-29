@@ -63,6 +63,13 @@ import {
   balance,
   forecast,
   pendingPlans,
+  planDelta,
+  planImpact,
+  planStatus,
+  plannedCost,
+  editPlan,
+  completePlan,
+  reopenPlan,
   available,
   cost,
   gross,
@@ -79,6 +86,7 @@ import {
   supabase,
   pull,
   push,
+  cloudSupportsIncomePlans,
   download,
   photo,
 } from "./lib/storage";
@@ -282,6 +290,18 @@ export function ZayApp({ simulated = false }: { simulated?: boolean }) {
       active = false;
     };
   }, [simulated]);
+  const [cloudPlansReady, setCloudPlansReady] = useState(false);
+  useEffect(() => {
+    setCloudPlansReady(false);
+    if (!user || !online) return;
+    let active = true;
+    void cloudSupportsIncomePlans().then((ready) => {
+      if (active) setCloudPlansReady(ready);
+    });
+    return () => {
+      active = false;
+    };
+  }, [user, online]);
   const state = import.meta.env.DEV || user ? saved?.state : undefined;
   const go = (page: string, id?: string, lot?: string) =>
     setRoute({ page, id, lot });
@@ -497,6 +517,7 @@ export function ZayApp({ simulated = false }: { simulated?: boolean }) {
     confirmation?.resolve(ok);
     setConfirmation(null);
   };
+  const [planFilter, setPlanFilter] = useState("all");
   const [form, setForm] = useState<Record<string, string>>({});
   const v = (k: string, fallback = "") => form[k] ?? fallback;
   const change =
@@ -728,7 +749,7 @@ export function ZayApp({ simulated = false }: { simulated?: boolean }) {
   } else if (!state) content = <Welcome />;
   else if (route.page === "home") {
     const current = balance(state);
-    const planned = pendingPlans(state).reduce((a, p) => a + p.amount, 0);
+    const planned = planImpact(state).expense;
     content = (
       <>
         <div className="greeting">
@@ -759,10 +780,10 @@ export function ZayApp({ simulated = false }: { simulated?: boolean }) {
         </button>
         <button
           className="text-button plan-shortcut"
-          onClick={() => go("plan-new")}
+          onClick={() => go("plans")}
         >
           <CalendarBlank size={21} />
-          Planificar gasto
+          Planificar ingresos y gastos
         </button>
         <section className="panel">
           <div className="between">
@@ -912,89 +933,132 @@ export function ZayApp({ simulated = false }: { simulated?: boolean }) {
         {button("+ Registrar movimiento", () => go("movement-new"))}
       </>
     );
-  } else if (route.page === "movement-new") {
-    title = "Nuevo movimiento";
+  } else if (["movement-new", "movement-edit"].includes(route.page)) {
+    const editing = route.page === "movement-edit";
+    const existing = editing
+      ? state.movements.find(
+          (m) =>
+            m.id === route.id &&
+            !m.voided &&
+            !state.plans.some((p) => p.movementId === m.id),
+        )
+      : undefined;
+    const initialType = existing && existing.amount > 0 ? "Ingreso" : "Egreso";
+    const amountText = v(
+      "amount",
+      existing ? (Math.abs(existing.amount) / 100).toFixed(2) : "",
+    );
+    const categories = ["Personal", "Regalo", "Otros"];
+    if (existing && !categories.includes(existing.category))
+      categories.push(existing.category);
+    title = editing ? "Editar movimiento" : "Nuevo movimiento";
     back = "movements";
-    const out = v("type", "Egreso") === "Egreso";
+    const out = v("type", initialType) === "Egreso";
     let amount = 0;
     try {
-      amount = cents(v("amount", "0"));
+      amount = cents(amountText);
     } catch {}
-    content = (
-      <form
-        onSubmit={(e) =>
-          submit(e, () =>
-            mutate(
-              (s) => {
-                const a = cents(v("amount"));
-                if (a <= 0) throw Error("El importe debe ser mayor a cero.");
-                s.movements.push({
-                  id: uid(),
-                  concept: v("concept").trim(),
-                  category: v("category", "Personal"),
-                  date: v("date", today()),
-                  amount: out ? -a : a,
-                });
-              },
-              "Movimiento registrado",
-              { page: "movements" },
-            ),
-          )
-        }
-      >
-        <div className="segments">
-          {["Ingreso", "Egreso"].map((type) => (
-            <button
-              key={type}
-              type="button"
-              className={v("type", "Egreso") === type ? "selected" : ""}
-              onClick={() => setForm((f) => ({ ...f, type }))}
-            >
-              {type === "Ingreso" ? <ArrowDownLeft /> : <ArrowUpRight />}
-              {type}
-            </button>
-          ))}
-        </div>
-        {field("Monto · MXN", "amount", {
-          inputMode: "decimal",
-          required: true,
-          placeholder: "0.00",
-          className: "amount-input",
-        })}
-        {field("Concepto", "concept", {
-          required: true,
-          maxLength: 150,
-          placeholder: "¿En qué se usó?",
-        })}
-        {field("Fecha", "date", {
-          type: "date",
-          required: true,
-          value: v("date", today()),
-          min: state.openingDate,
-          max: today(),
-        })}
-        {select("Categoría", "category", ["Personal", "Regalo", "Otros"])}
-        <div className="panel">
-          <span className="muted">Tu efectivo después</span>
-          <div
-            className={
-              "amount " +
-              (balance(state) + (out ? -amount : amount) < 0 ? "negative" : "")
-            }
-          >
-            {money(balance(state) + (out ? -amount : amount))}
+    const updatedBalance =
+      balance(state) - (existing?.amount ?? 0) + (out ? -amount : amount);
+    content =
+      editing && !existing ? (
+        <Empty
+          title="Este movimiento no se puede editar aquí"
+          description="Si está ligado a un plan, edítalo desde Planes."
+        />
+      ) : (
+        <form
+          onSubmit={(e) =>
+            submit(e, () =>
+              mutate(
+                (s) => {
+                  const a = cents(amountText);
+                  if (a <= 0) throw Error("El importe debe ser mayor a cero.");
+                  const changes = {
+                    concept: v("concept", existing?.concept ?? "").trim(),
+                    category: v("category", existing?.category ?? "Personal"),
+                    date: v("date", existing?.date ?? today()),
+                    amount: out ? -a : a,
+                  };
+                  if (existing) {
+                    const target = s.movements.find(
+                      (m) => m.id === existing.id && !m.voided,
+                    );
+                    if (
+                      !target ||
+                      s.plans.some((p) => p.movementId === target.id)
+                    )
+                      throw Error("Edita el movimiento desde su plan.");
+                    Object.assign(target, changes);
+                  } else s.movements.push({ id: uid(), ...changes });
+                },
+                existing
+                  ? "Movimiento corregido: " + existing.concept
+                  : "Movimiento registrado",
+                existing
+                  ? { page: "entry", id: existing.id }
+                  : { page: "movements" },
+              ),
+            )
+          }
+        >
+          <div className="segments">
+            {["Ingreso", "Egreso"].map((type) => (
+              <button
+                key={type}
+                type="button"
+                className={v("type", initialType) === type ? "selected" : ""}
+                onClick={() => setForm((f) => ({ ...f, type }))}
+              >
+                {type === "Ingreso" ? <ArrowDownLeft /> : <ArrowUpRight />}
+                {type}
+              </button>
+            ))}
           </div>
-          <small>Saldo actual {money(balance(state))}</small>
-        </div>
-        <button className="primary" disabled={busy}>
-          Guardar {out ? "egreso" : "ingreso"}
-        </button>
-      </form>
-    );
+          {field("Monto · MXN", "amount", {
+            inputMode: "decimal",
+            required: true,
+            placeholder: "0.00",
+            className: "amount-input",
+            value: amountText,
+          })}
+          {field("Concepto", "concept", {
+            required: true,
+            maxLength: 150,
+            placeholder: "¿En qué se usó?",
+            value: v("concept", existing?.concept ?? ""),
+          })}
+          {field("Fecha", "date", {
+            type: "date",
+            required: true,
+            value: v("date", existing?.date ?? today()),
+            min: state.openingDate,
+            max: today(),
+          })}
+          {select("Categoría", "category", categories, existing?.category)}
+          <div className="panel">
+            <span className="muted">Tu efectivo después</span>
+            <div className={"amount " + (updatedBalance < 0 ? "negative" : "")}>
+              {money(updatedBalance)}
+            </div>
+            <small>Saldo actual {money(balance(state))}</small>
+          </div>
+          <button className="primary" disabled={busy}>
+            {editing
+              ? "Guardar cambios"
+              : out
+                ? "Guardar egreso"
+                : "Guardar ingreso"}
+          </button>
+        </form>
+      );
   } else if (route.page === "entry") {
     back = "movements";
     title = "Detalle del movimiento";
     const entry = entries(state).find((e) => e.id === route.id);
+    const linkedPlan = state.plans.find(
+      (p) => p.movementId === entry?.sourceId && p.movementId,
+    );
     content = entry ? (
       <>
         <span className="eyebrow">{entry.category}</span>
@@ -1011,6 +1075,15 @@ export function ZayApp({ simulated = false }: { simulated?: boolean }) {
           )
         ) : (
           <>
+            {linkedPlan
+              ? button(
+                  "Editar desde el plan",
+                  () => go("plan-edit", linkedPlan.id),
+                  true,
+                )
+              : button("Editar movimiento", () =>
+                  go("movement-edit", entry.sourceId),
+                )}
             <div className="notice">
               Las anulaciones se conservan en el historial; no borran el
               registro original.
@@ -1051,28 +1124,82 @@ export function ZayApp({ simulated = false }: { simulated?: boolean }) {
     );
   } else if (route.page === "plans") {
     title = "Planes";
-    const pending = pendingPlans(state);
+    const remaining = new Map(pendingPlans(state).map((p) => [p.id, p.amount]));
+    const visible = state.plans
+      .filter(
+        (p) => planFilter === "all" || planStatus(state, p) === planFilter,
+      )
+      .sort((a, b) => a.date.localeCompare(b.date));
+    const totals = planImpact(state);
+    const allowIncome =
+      !scope.startsWith("workspace:") ||
+      cloudPlansReady ||
+      state.plans.some((p) => p.kind === "income");
     content = (
       <>
-        <p className="muted">Decide antes de gastar.</p>
+        <p className="muted">
+          Anticipa lo que vas a cobrar y pagar sin modificar tu efectivo real.
+        </p>
         <section className="panel balance">
-          <span className="muted">Gastos planeados</span>
+          <span className="muted">Saldo tras los planes pendientes</span>
           <div className="amount">
-            {money(pending.reduce((a, p) => a + p.amount, 0))}
+            {money(balance(state) + totals.income - totals.expense)}
           </div>
           <small>Efectivo actual {money(balance(state))}</small>
+          <div className="split">
+            <div>
+              <span>Ingresos planeados</span>
+              <strong className="positive">{money(totals.income)}</strong>
+            </div>
+            <div>
+              <span>Gastos planeados</span>
+              <strong>{money(totals.expense)}</strong>
+            </div>
+          </div>
         </section>
         <section className="panel">
           <h2>Tu saldo previsto</h2>
           <Chart s={state} />
         </section>
         <div className="section-heading">
-          <h2>Gastos programados</h2>
+          <h2>Calendario de planes</h2>
         </div>
-        {pending.length ? (
-          pending
-            .sort((a, b) => a.date.localeCompare(b.date))
-            .map((p) => (
+        <div
+          className="segments plan-filters"
+          role="group"
+          aria-label="Filtrar planes por estatus"
+        >
+          {(
+            [
+              ["all", "Todos"],
+              ["planned", "Planeados"],
+              ["completed", "Completados"],
+              ["cancelled", "Cancelados"],
+            ] as const
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={planFilter === value}
+              className={planFilter === value ? "selected" : ""}
+              onClick={() => setPlanFilter(value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {visible.length ? (
+          visible.map((p) => {
+            const status = planStatus(state, p);
+            const label =
+              status === "completed"
+                ? "Completado"
+                : status === "cancelled"
+                  ? "Cancelado"
+                  : p.date < today()
+                    ? "Planeado · vencido"
+                    : "Planeado";
+            return (
               <button
                 key={p.id}
                 className="plan-row panel"
@@ -1081,186 +1208,346 @@ export function ZayApp({ simulated = false }: { simulated?: boolean }) {
                 <CalendarBlank size={24} />
                 <div>
                   <h3>{p.concept}</h3>
-                  <small>{shortDate(p.date)}</small>
-                </div>
-                <div className="right">
-                  <strong>{money(p.amount)}</strong>
-                  <small className="gold">
-                    {p.date < today() ? "Fecha vencida" : "Pendiente"}
+                  <small>
+                    {p.kind === "income" ? "Ingreso" : "Egreso"} ·{" "}
+                    {shortDate(p.date)}
                   </small>
                 </div>
+                <div className="right">
+                  <strong className={p.kind === "income" ? "positive" : ""}>
+                    {money(planDelta(p))}
+                  </strong>
+                  <small
+                    className={
+                      status === "completed"
+                        ? "positive"
+                        : status === "planned"
+                          ? "gold"
+                          : "muted"
+                    }
+                  >
+                    {label}
+                  </small>
+                  {status === "planned" && p.lotId && (
+                    <small>Pendiente {money(remaining.get(p.id) ?? 0)}</small>
+                  )}
+                </div>
               </button>
-            ))
+            );
+          })
         ) : (
           <Empty
-            title="Sin gastos comprometidos"
-            description="Planea una compra para conocer su impacto antes de pagarla."
+            title="Sin planes en esta vista"
+            description="Agrega un ingreso o egreso, o cambia el filtro."
           />
         )}
         <small className="hint">
-          Lo planeado aún no se descuenta del efectivo actual.
+          Lo planeado no cambia el efectivo actual hasta registrarlo como
+          cobrado o pagado.
         </small>
-        {button("+ Planificar gasto", () => go("plan-new"))}
-        {state.plans.some((p) => p.movementId) && (
-          <p className="muted">
-            {state.plans.filter((p) => p.movementId).length} planes pagados
-            registrados en Movimientos.
-          </p>
+        <div className="plan-actions">
+          {button("+ Planificar gasto", () => go("plan-new"))}
+          {allowIncome &&
+            button("+ Planificar ingreso", () => go("plan-income"), true)}
+        </div>
+        {!allowIncome && (
+          <small className="hint">
+            Planeación de ingresos disponible en el ejemplo local; pendiente de
+            habilitar en la nube.
+          </small>
         )}
       </>
     );
-  } else if (route.page === "plan-new") {
-    title = "Planificar gasto";
-    back = "plans";
-    let a = 0;
-    try {
-      a = cents(v("amount", "0"));
-    } catch {}
-    content = (
-      <form
-        onSubmit={(e) =>
-          submit(e, () =>
-            mutate(
-              (s) =>
-                s.plans.push({
-                  id: uid(),
-                  concept: v("concept").trim(),
-                  date: v("date", today()),
-                  amount: cents(v("amount")),
-                  category: v("category", "Personal"),
-                }),
-              "Gasto planeado",
-              { page: "plans" },
-            ),
-          )
-        }
-      >
-        <p className="muted">Mira cómo cambia tu efectivo.</p>
-        {field("Concepto", "concept", { required: true, maxLength: 150 })}
-        {field("Monto · MXN", "amount", {
-          inputMode: "decimal",
-          required: true,
-          placeholder: "0.00",
-        })}
-        {field("Fecha prevista", "date", {
-          type: "date",
-          value: v("date", today()),
-          min: today(),
-          required: true,
-        })}
-        {select("Categoría", "category", ["Personal", "Inversión", "Otros"])}
-        <section className="panel">
-          <h2>Impacto en tu efectivo</h2>
-          <div className="summary-row">
-            <span>Disponible tras otros planes</span>
-            <strong>
-              {money(
-                balance(state) -
-                  pendingPlans(state).reduce((a, p) => a + p.amount, 0),
-              )}
-            </strong>
-          </div>
-          <div className="summary-row total">
-            <span>Incluyendo este gasto</span>
-            <strong>
-              {money(
-                balance(state) -
-                  pendingPlans(state).reduce((a, p) => a + p.amount, 0) -
-                  a,
-              )}
-            </strong>
-          </div>
-        </section>
-        <div className="notice">
-          Se incluirá en tu proyección. El efectivo cambia cuando registres el
-          pago.
-        </div>
-        <button className="primary" disabled={busy}>
-          Guardar plan
-        </button>
-      </form>
+  } else if (["plan-new", "plan-income", "plan-edit"].includes(route.page)) {
+    const existing =
+      route.page === "plan-edit"
+        ? state.plans.find((p) => p.id === route.id)
+        : undefined;
+    const movement = existing?.movementId
+      ? state.movements.find((m) => m.id === existing.movementId)
+      : undefined;
+    const income = existing
+      ? existing.kind === "income"
+      : route.page === "plan-income";
+    const allowIncome =
+      !scope.startsWith("workspace:") ||
+      cloudPlansReady ||
+      state.plans.some((p) => p.kind === "income");
+    const planDate = v("date", existing?.date ?? today());
+    const due = planImpact(state, planDate, existing?.id);
+    const baseline = balance(state, planDate) + due.income - due.expense;
+    const categories = income
+      ? ["Ingresos", "Otros"]
+      : ["Personal", "Inversión", "Otros"];
+    if (existing && !categories.includes(existing.category))
+      categories.push(existing.category);
+    const category = v("category", existing?.category ?? categories[0]);
+    const amountText = v(
+      "amount",
+      existing ? (existing.amount / 100).toFixed(2) : "",
     );
+    title = existing
+      ? "Editar plan"
+      : income
+        ? "Planificar ingreso"
+        : "Planificar gasto";
+    back = "plans";
+    let amount = 0;
+    try {
+      amount = cents(amountText);
+    } catch {}
+    const changeValues = () => ({
+      concept: v("concept", existing?.concept ?? "").trim(),
+      date: planDate,
+      amount: cents(amountText),
+      category,
+    });
+    content =
+      income && !allowIncome ? (
+        <Empty
+          title="Ingresos en la nube aún no habilitados"
+          description="Puedes probar el flujo con datos de ejemplo."
+        />
+      ) : (
+        <form
+          onSubmit={(e) =>
+            submit(e, () =>
+              mutate(
+                (s) => {
+                  const values = changeValues();
+                  if (existing)
+                    editPlan(
+                      s,
+                      existing.id,
+                      values,
+                      movement ? v("actualDate", movement.date) : undefined,
+                    );
+                  else
+                    s.plans.push({
+                      id: uid(),
+                      ...values,
+                      ...(income ? { kind: "income" as const } : {}),
+                    });
+                },
+                existing
+                  ? "Plan editado: " + existing.concept
+                  : income
+                    ? "Ingreso planeado"
+                    : "Gasto planeado",
+                existing
+                  ? { page: "plan", id: existing.id }
+                  : { page: "plans" },
+              ),
+            )
+          }
+        >
+          {field("Concepto", "concept", {
+            required: true,
+            maxLength: 150,
+            value: v("concept", existing?.concept ?? ""),
+          })}
+          {field("Monto · MXN", "amount", {
+            inputMode: "decimal",
+            required: true,
+            placeholder: "0.00",
+            value: amountText,
+          })}
+          {field("Fecha prevista", "date", {
+            type: "date",
+            value: planDate,
+            min: state.openingDate,
+            required: true,
+          })}
+          {movement &&
+            field(income ? "Fecha del cobro" : "Fecha del pago", "actualDate", {
+              type: "date",
+              value: v("actualDate", movement.date),
+              min: state.openingDate,
+              max: today(),
+              required: true,
+            })}
+          {existing?.lotId ? (
+            <p className="muted">
+              Categoría: {existing.category} · Compras registradas:{" "}
+              {money(plannedCost(state, existing))}
+            </p>
+          ) : (
+            select("Categoría", "category", categories, existing?.category)
+          )}
+          {!movement && !existing?.cancelled && (
+            <section className="panel">
+              <h2>Impacto a la fecha prevista</h2>
+              <div className="summary-row">
+                <span>Sin este plan</span>
+                <strong>{money(baseline)}</strong>
+              </div>
+              <div className="summary-row total">
+                <span>Con este {income ? "ingreso" : "gasto"}</span>
+                <strong>
+                  {money(
+                    baseline +
+                      (income
+                        ? amount
+                        : -Math.max(
+                            0,
+                            amount -
+                              (existing ? plannedCost(state, existing) : 0),
+                          )),
+                  )}
+                </strong>
+              </div>
+            </section>
+          )}
+          <div className="notice">
+            {movement
+              ? "Al guardar se actualiza el movimiento real asociado; no se crea otro."
+              : "El plan no cambia el efectivo real hasta registrar el cobro o pago."}
+          </div>
+          <button className="primary" disabled={busy}>
+            Guardar plan
+          </button>
+        </form>
+      );
   } else if (route.page === "plan") {
-    title = "Gasto planeado";
     back = "plans";
     const p = state.plans.find((p) => p.id === route.id);
+    const income = p?.kind === "income";
+    title = income ? "Ingreso planeado" : "Gasto planeado";
+    const status = p ? planStatus(state, p) : undefined;
+    const movement = p?.movementId
+      ? state.movements.find((m) => m.id === p.movementId)
+      : undefined;
     content = p ? (
       <>
+        <span className="eyebrow">
+          {status === "completed"
+            ? "Completado"
+            : status === "cancelled"
+              ? "Cancelado"
+              : "Planeado"}
+        </span>
         <h2>{p.concept}</h2>
-        <div className="amount">{money(p.amount)}</div>
-        <p>{shortDate(p.date)}</p>
-        <div className="notice">
-          {p.category === "Inversión"
-            ? "Agrega los productos comprados al lote. Cada compra reduce el pendiente del plan y el efectivo una sola vez."
-            : "Al marcarlo como pagado se registra un egreso una sola vez."}
-        </div>
-        {p.category === "Inversión"
-          ? button(
-              p.lotId
-                ? "Agregar productos al lote"
-                : "Registrar compra de productos",
-              () =>
+        <div className="amount">{money(planDelta(p))}</div>
+        <p>Fecha prevista: {shortDate(p.date)}</p>
+        {movement && (
+          <p>
+            {income ? "Cobrado" : "Pagado"}: {shortDate(movement.date)}
+          </p>
+        )}
+        {p.lotId && (
+          <div className="notice">
+            Vinculado a un lote. Ya se contabilizaron{" "}
+            {money(plannedCost(state, p))} en compras. Para corregir compras
+            reales, edita la inversión, no el estado del plan.
+          </div>
+        )}
+        {status === "planned" && !p.lotId && (
+          <form
+            onSubmit={(e) =>
+              submit(e, () =>
+                mutate(
+                  (s) => completePlan(s, p.id, v("actualDate", today())),
+                  "Plan completado: " + p.concept,
+                ),
+              )
+            }
+          >
+            {field(
+              income ? "Fecha del cobro" : "Fecha del pago",
+              "actualDate",
+              {
+                type: "date",
+                value: v("actualDate", today()),
+                min: state.openingDate,
+                max: today(),
+                required: true,
+              },
+            )}
+            <button className="primary" disabled={busy}>
+              {income ? "Registrar cobro" : "Registrar pago"}
+            </button>
+          </form>
+        )}
+        {status === "planned" &&
+          !income &&
+          p.category === "Inversión" &&
+          button(
+            p.lotId
+              ? "Agregar productos al lote"
+              : "Registrar compra en un lote",
+            () =>
+              run(() =>
+                mutate((s) => {
+                  const plan = s.plans.find((x) => x.id === p.id)!;
+                  if (plan.movementId || plan.cancelled)
+                    throw Error("El plan ya está resuelto.");
+                  if (!plan.lotId) {
+                    const id = uid();
+                    s.lots.push({
+                      id,
+                      name: plan.concept,
+                      createdAt: today(),
+                      products: [],
+                      sales: [],
+                      rules: [],
+                    });
+                    plan.lotId = id;
+                  }
+                  return { page: "product-new", lot: plan.lotId };
+                }, "Plan vinculado a inversión"),
+              ),
+            true,
+          )}
+        {p.lotId &&
+          button("Ver inversión relacionada", () => go("lot", p.lotId), true)}
+        {button("Editar plan", () => go("plan-edit", p.id), true)}
+        {status === "planned" &&
+          button(
+            "Cancelar plan",
+            async () => {
+              if (
+                await confirmAction(
+                  "¿Cancelar este plan? Sale de la proyección y no cambia el efectivo.",
+                )
+              )
                 run(() =>
                   mutate((s) => {
-                    const plan = s.plans.find((x) => x.id === p.id)!;
-                    if (!plan.lotId) {
-                      const id = uid();
-                      s.lots.push({
-                        id,
-                        name: plan.concept,
-                        createdAt: today(),
-                        products: [],
-                        sales: [],
-                        rules: [],
-                      });
-                      plan.lotId = id;
-                    }
-                    return { page: "product-new", lot: plan.lotId };
-                  }, "Plan vinculado a inversión"),
-                ),
-            )
-          : button("Registrar pago de hoy", () =>
-              run(() =>
-                mutate(
-                  (s) => {
-                    const plan = s.plans.find((x) => x.id === p.id)!;
-                    if (plan.movementId || plan.cancelled)
+                    const target = s.plans.find((x) => x.id === p.id)!;
+                    if (planStatus(s, target) !== "planned")
                       throw Error("El plan ya está resuelto.");
-                    const id = uid();
-                    s.movements.push({
-                      id,
-                      amount: -plan.amount,
-                      concept: plan.concept,
-                      category: plan.category,
-                      date: today(),
-                    });
-                    plan.movementId = id;
-                  },
-                  "Plan pagado: " + p.concept,
-                  { page: "plans" },
-                ),
-              ),
-            )}
-        {button(
-          "Cancelar plan",
-          async () => {
-            if (
-              await confirmAction("¿Cancelar este plan? No afecta tu efectivo.")
-            )
-              run(() =>
-                mutate(
-                  (s) => {
-                    s.plans.find((x) => x.id === p.id)!.cancelled = true;
-                  },
-                  "Plan cancelado",
-                  { page: "plans" },
-                ),
-              );
-          },
-          true,
-        )}
+                    target.cancelled = true;
+                  }, "Plan cancelado: " + p.concept),
+                );
+            },
+            true,
+          )}
+        {(movement || status === "cancelled") &&
+          button(
+            movement ? "Deshacer y volver a planeado" : "Reactivar plan",
+            async () => {
+              if (
+                await confirmAction(
+                  movement
+                    ? "¿Deshacer el registro real y volver a planeado? El movimiento se anulará y quedará en el historial."
+                    : "¿Reactivar este plan y volver a incluirlo en la proyección?",
+                )
+              )
+                run(() =>
+                  mutate(
+                    (s) => reopenPlan(s, p.id),
+                    "Plan reabierto: " + p.concept,
+                  ),
+                );
+            },
+            true,
+          )}
       </>
-    ) : null;
+    ) : (
+      <Empty
+        title="Plan no encontrado"
+        description="Regresa a Planes para consultar tus registros."
+      />
+    );
   } else if (route.page === "investments") {
     title = "Inversión";
     content = (
